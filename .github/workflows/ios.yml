@@ -178,6 +178,68 @@ jobs:
           /usr/bin/plutil -lint -- "$project/project.pbxproj"
           printf 'UNITY_XCODE_PROJECT=%s\n' "$project" >> "$GITHUB_ENV"
 
+      - name: Restaurar os arquivos ausentes do IL2CPP
+        env:
+          UNITY_IOS_SUPPORT_URL: https://download.unity3d.com/download_unity/4af31df58517/LinuxEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-2022.3.62f1.tar.xz
+          UNITY_IOS_SUPPORT_SHA256: 24079c42a0c86d6abc82971b2b014d51edf51851ba8d6f6f4e929f5a7ce5fb37
+        run: |
+          python3 <<'PY'
+          import hashlib
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          project_dir = Path(os.environ["UNITY_XCODE_PROJECT"]).parent
+          deploy = project_dir / "Il2CppOutputProject/IL2CPP/build/deploy_arm64"
+          deps = json.loads((deploy / "il2cpp.deps.json").read_bytes())
+          target = deps["targets"][deps["runtimeTarget"]["name"]]
+          required = {
+              Path(asset).name
+              for package in target.values()
+              for kind in ("native", "runtime")
+              for asset in package.get(kind, {})
+          }
+          missing = []
+          for name in sorted(required):
+              destination = deploy / name
+              if not destination.is_file() or destination.stat().st_size == 0:
+                  missing.append(name)
+
+          if not missing:
+              print("As dependências do IL2CPP já estão completas.")
+              raise SystemExit(0)
+
+          with (project_dir / "Data/globalgamemanagers").open("rb") as managers:
+              if b"2022.3.62f1\x00" not in managers.read(1024):
+                  raise SystemExit("A restauração requer a exportação do Campo90 feita com Unity 2022.3.62f1.")
+
+          # O módulo também contém a pasta deploy_arm64 para a compilação no macOS.
+          module_path = "Editor/Data/PlaybackEngines/iOSSupport/il2cpp/build/deploy_arm64"
+          with tempfile.TemporaryDirectory(prefix="campo90-il2cpp-", dir=os.environ["RUNNER_TEMP"]) as temp:
+              work = Path(temp)
+              archive = work / "unity-ios-support.tar.xz"
+              print(f"Baixando o módulo oficial da Unity para repor {len(missing)} arquivos do IL2CPP.", flush=True)
+              subprocess.run([
+                  "/usr/bin/curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3",
+                  "--output", str(archive), os.environ["UNITY_IOS_SUPPORT_URL"],
+              ], check=True)
+              with archive.open("rb") as package:
+                  digest = hashlib.file_digest(package, "sha256").hexdigest()
+              if digest != os.environ["UNITY_IOS_SUPPORT_SHA256"]:
+                  raise SystemExit("SHA-256 do módulo iOS da Unity diferente do esperado.")
+
+              subprocess.run([
+                  "/usr/bin/tar", "-xf", str(archive), "-C", str(work),
+                  *(f"./{module_path}/{name}" for name in missing),
+              ], check=True)
+              for name in missing:
+                  shutil.copy2(work / module_path / name, deploy / name)
+                  print(f"Restaurado: {name}")
+          PY
+
       - name: Compilar o app iOS sem assinatura
         run: |
           project_args=(-project "$UNITY_XCODE_PROJECT")
